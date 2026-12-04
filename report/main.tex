@@ -1,0 +1,384 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{xurl}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+
+\begin{document}
+
+\title{A Pruning-Aware, Streaming INT8\\Vision Transformer Accelerator in RTL}
+
+\author{\IEEEauthorblockN{Zhengran Pan}
+\IEEEauthorblockA{Department of Electrical and Computer Engineering, Rice University, Houston, TX, USA}}
+
+\maketitle
+
+\begin{abstract}
+Vision Transformers (ViTs) on edge hardware face three well-known problems: nonlinear operations become the bottleneck once matrix products are quantized, pruning rarely turns into real speedup, and the data dependency of attention stalls hardware pipelines. Existing accelerators usually handle one of them at a time. This work handles all three in one register-transfer-level (RTL) design of a six-block MNIST ViT. The datapath is INT8 from raw pixels to the class, with exact integer division and square root in pipelined on-chip units. Attention heads are computed one at a time, so pruned heads cost no cycles, and a script sizes every unit for each pruning mask. All units of a block work concurrently on a token stream. The design produces one image every 3,244 cycles, 4.4\% above the bound set by its 3,404 matrix multipliers, and matches a Python INT8 model bit for bit on 1,000 test images.
+\end{abstract}
+
+\section{Introduction}
+
+Vision Transformers \cite{vit_paper}, built on the Transformer \cite{transformer}, reach high accuracy in image classification, but deploying them on edge devices requires integer arithmetic and a fixed hardware budget. The literature points to three problems that show up once a Transformer is mapped to such hardware.
+
+\emph{Nonlinear operations.} Softmax, LayerNorm and GELU account for about 1\% of the floating-point operations of BERT-Base but 18--49\% of its memory operations \cite{kim_survey}. Quantizing only the matrix products to INT8 therefore yields just 1.10--1.28$\times$ end-to-end speedup on a GPU \cite{sole}.
+
+\emph{Pruning versus real speedup.} Unstructured sparsity is hard to exploit in hardware; only structured pruning shrinks the computation, and only if the hardware actually skips the removed work \cite{kim_survey}.
+
+\emph{Attention dataflow.} Self-attention is the main bottleneck of ViTs \cite{fpga_survey}. It places a row-wise softmax, which needs a complete row of scores, between two matrix products, and this mix of matrix products and memory-bound nonlinear operations makes Transformers hard to schedule; naive mappings can fall below 1\% hardware utilization \cite{kim_survey}.
+
+Each problem has been studied on its own. I-ViT \cite{ivit} and SOLE \cite{sole} make softmax and LayerNorm integer-friendly with approximations. HeatViT \cite{heatvit} and Parikh et al. \cite{parikh} accelerate token and weight-block pruning on FPGAs. ViTA \cite{vita} pipelines attention at the head level for edge devices and reports about 90\% utilization. None of the works reviewed here deals with all three problems in one design.
+
+The goal of this project is to deal with all three in one accelerator: an end-to-end INT8 ViT, fully in hardware, in which (1) nonlinear operations run on chip beside the matrix units and never slow the stream, (2) removing a head removes real cycles and real hardware, and (3) the pipeline runs close to the limit set by its multipliers. The testbed is a six-block ViT for MNIST, and every hardware version is checked bit by bit against a Python integer model. The main contributions are an INT8 datapath whose nonlinear units are pipelined on chip and use exact division and square root; head-level pruning mapped to a head-serial schedule with per-mask multiplier allocation; and a token-streaming encoder block that keeps 96\% of the matrix multipliers busy.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{\begin{tikzpicture}[font=\footnotesize,
+  unit/.style={draw=none, fill={rgb,255:red,27;green,39;blue,89}, text=white, minimum width=13.5mm, minimum height=7.5mm, align=center, font=\footnotesize\bfseries},
+  buf/.style={draw=gray, fill=gray!12, minimum width=5.6mm, minimum height=5.2mm, align=center, font=\scriptsize},
+  arr/.style={-{Stealth[length=1.5mm]}, gray!70!black},
+  res/.style={-{Stealth[length=1.5mm]}, draw={rgb,255:red,217;green,84;blue,30}}]
+\node[buf] (X) at (0,0) {X};
+\node[unit, right=2.2mm of X] (ln1) {LN1};
+\node[buf, right=2.2mm of ln1] (h1) {H1};
+\node[unit, right=2.2mm of h1] (qkv) {Q/K/V};
+\node[buf, right=2.2mm of qkv, minimum width=8mm] (sl) {head\\slots};
+\node[unit, right=2.2mm of sl] (att) {ATT};
+\node[buf, right=2.2mm of att] (c) {C};
+\node[unit, right=2.2mm of c] (res1) {RES1};
+\node[buf, right=2.2mm of res1] (r1) {R1};
+\node[unit, right=2.2mm of r1] (ln2) {LN2};
+\node[buf, right=2.2mm of ln2] (h2) {H2};
+\node[unit, right=2.2mm of h2] (fc1) {FC1\\+GELU};
+\node[buf, right=2.2mm of fc1] (g) {G};
+\node[unit, right=2.2mm of g] (fc2) {FC2\\+res.};
+\node[buf, right=2.2mm of fc2] (y) {Y};
+\foreach \a/\b in {X/ln1, ln1/h1, h1/qkv, qkv/sl, sl/att, att/c, c/res1, res1/r1, r1/ln2, ln2/h2, h2/fc1, fc1/g, g/fc2, fc2/y} \draw[arr] (\a) -- (\b);
+\draw[arr] ($(X.west)+(-5mm,0)$) node[left, font=\scriptsize]{tokens in} -- (X.west);
+\draw[arr] (y.east) -- ++(5mm,0) node[right, font=\scriptsize]{tokens out};
+\draw[res] (X.north) -- ++(0,5mm) -| node[pos=0.25, above, font=\scriptsize]{residual: X kept until RES1} (res1.north);
+\draw[res] (r1.south) -- ++(0,-5mm) -| node[pos=0.25, below, font=\scriptsize]{residual: R1 kept until FC2} (fc2.south);
+\node[font=\scriptsize, text=gray!40!black, align=center] at ($(sl.south)+(0,-7mm)$) {ATT: SCORE $\to$ SUM $\to$ PROB $\to$ PV\\four rows in flight};
+\end{tikzpicture}}
+\caption{Streaming encoder block. Dark boxes are compute units that all run at the same time; light boxes are on-chip buffers with two or three image banks and a completed-row counter per bank. Orange lines are the residual paths.}
+\label{fig:block}
+\end{figure*}
+
+\section{Methods}
+
+\subsection{Model and Development Flow}
+
+The reference model is a compact PyTorch ViT for MNIST \cite{vit_repo} (Table~\ref{tab:model}). A 4$\times$4 patch embedding turns a 28$\times$28 image into 49 patches, and a class (CLS) token is added, giving $T=50$ tokens of dimension $D=64$. Each of the six pre-norm encoder blocks computes
+\begin{equation}
+\begin{aligned}
+x &\leftarrow x + \operatorname{MHA}(\operatorname{LN}_1(x)),\\
+x &\leftarrow x + \operatorname{FC}_2\bigl(\operatorname{GELU}(\operatorname{FC}_1(\operatorname{LN}_2(x)))\bigr),
+\end{aligned}
+\label{eq:block}
+\end{equation}
+where the multi-head attention (MHA) has four heads of 16 dimensions and no output projection. Two LayerNorms and a classifier ($\operatorname{FC}$, $\tanh$, $\operatorname{FC}$) act on the CLS token.
+
+\begin{table}[t]
+\caption{Model Configuration}
+\label{tab:model}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lc}
+\toprule
+Input image / patch & 28$\times$28 / 4$\times$4 \\
+Tokens $T$ $\times$ embedding $D$ & 50 $\times$ 64 \\
+Encoder blocks, heads $\times$ head dim. & 6, 4 $\times$ 16 \\
+MLP hidden dimension & 128 \\
+Parameters & about 185K \\
+Float test accuracy (10,000 images) & 99.46\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The design was built in steps: the trained float model, head pruning, a Python INT8 model that serves as the golden reference, a fully parallel RTL version used as a functional reference, a first streaming version (v1) with reusable units whose stages run one after another, and the final streaming version (v2) described below. The model steps were compared by accuracy; every hardware version had to match the Python INT8 model bit for bit before the next step started.
+
+\subsection{INT8 Datapath}
+
+All values exchanged between units are 8-bit, from the raw pixels (unsigned) to the classifier input; only accumulators and the final logits are wider (32 bits; 20 bits for attention scores). Every scale is a power of two, $x_{\mathrm{real}} = q\cdot 2^{-f}$, so moving an accumulator $a$ to a format with $s$ fewer fraction bits is a rounded right shift followed by saturation \cite{jacob}:
+\begin{equation}
+q = \operatorname{sat}_8\bigl((a + 2^{s-1}) \gg s\bigr).
+\label{eq:requant}
+\end{equation}
+Scales were chosen per tensor type in the Python model (for example $2^{-4}$ for most activations and $2^{-7}$ for the classifier's $\tanh$ output) and are hard-wired as shift amounts, so no multiplier is spent on rescaling. An earlier version of this design used 16-bit fixed point (Q4.12) throughout; INT8 halves the width of all buffers and of the matrix multipliers. Inside LayerNorm, the input is shifted to Q4.12 and the 16-bit Q4.12 gamma and beta are kept, because normalization needs the extra precision; the result is rounded back to INT8. The exponential, GELU and $\tanh$ use small tables (129 and 256 entries). Fig.~\ref{fig:datapath} shows the formats along the datapath.
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[font=\scriptsize,
+  st/.style={draw=none, fill={rgb,255:red,27;green,39;blue,89}, text=white, minimum width=11mm, minimum height=6mm, align=center},
+  nl/.style={st, fill={rgb,255:red,217;green,84;blue,30}},
+  arr/.style={-{Stealth[length=1.2mm]}, gray!70!black},
+  lab/.style={font=\tiny, text=gray!40!black, align=center}]
+\node[st] (px) at (0,0) {Pixels};
+\node[st] (pe) at (1.45,0) {Patch\\emb.};
+\node[nl] (ln) at (2.9,0) {Layer-\\Norm};
+\node[st] (qk) at (4.35,0) {Q/K/V,\\scores};
+\node[nl] (sm) at (5.8,0) {Softmax};
+\node[st] (mlp) at (7.25,0) {MLP};
+\node[st] (cl) at (8.7,0) {Classif.};
+\foreach \a/\b in {px/pe, pe/ln, ln/qk, qk/sm, sm/mlp, mlp/cl} \draw[arr] (\a) -- (\b);
+\node[lab, below=1mm of px] {UINT8};
+\node[lab, below=1mm of pe] {INT8\\(INT32 acc.)};
+\node[lab, below=1mm of ln] {Q4.12 inside,\\exact $\sqrt{\cdot}$, $\div$};
+\node[lab, below=1mm of qk] {INT8,\\20-bit scores};
+\node[lab, below=1mm of sm] {exp table,\\exact $\div$};
+\node[lab, below=1mm of mlp] {GELU table};
+\node[lab, below=1mm of cl] {tanh table,\\INT32 logits};
+\node[font=\tiny, text=gray!40!black] at (4.35,0.62) {$\times 6$ blocks: LayerNorm, attention, residual, LayerNorm, MLP, residual};
+\end{tikzpicture}}
+\caption{Number formats along the datapath. Values between units are 8-bit; orange units need division or square root and are exact and pipelined.}
+\label{fig:datapath}
+\end{figure}
+
+The nonlinear operations stay on chip in dedicated pipelined units, so their data never makes a round trip to a shared memory. LayerNorm reads each token once and accumulates $\sum x$ and $\sum x^2$, using the exact integer identity
+\begin{equation}
+\textstyle\sum_i (x_i-\mu)^2 = \sum_i x_i^2 - 2\mu\sum_i x_i + 64\,\mu^2,
+\label{eq:ln}
+\end{equation}
+followed by a pipelined integer square root and eight pipelined restoring dividers (one quotient bit per stage). Softmax subtracts the row maximum, looks up $e_j$, and computes the probability
+\begin{equation}
+p_j = \min\Bigl(\Bigl\lfloor \frac{2^7 e_j + \lfloor S/2 \rfloor}{S} \Bigr\rfloor,\ 127\Bigr),\quad S=\textstyle\sum_j e_j,
+\label{eq:prob}
+\end{equation}
+with pipelined dividers. The division and square root are exact, not approximated, and the exponential, GELU and $\tanh$ tables are the same as in the golden model. These units add latency, but they accept a new operand every cycle, so they do not slow the stream, and the RTL stays bit-exact with the golden model.
+
+\subsection{Head Pruning}
+
+Heads are the pruning unit because each head is an independent slice of the attention: its own 16 columns of Q, K and V, its own scores and softmax, and its own 16 context columns. Following Michel et al. \cite{michel}, the importance of head $h$ is the expected magnitude of the loss gradient with respect to a gate on its output, normalized within each block. Heads are then removed greedily, least important first (Fig.~\ref{fig:pruning}). Removing four of the 24 heads keeps 98.99\% accuracy ($-0.47$ points), whereas a fifth head costs another 1.2 points and accuracy collapses after thirteen heads; four heads are therefore removed, and blocks 1--6 keep 4, 2, 3, 4, 3 and 4 heads.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_pruning.pdf}
+\caption{Head pruning (float model, 10,000 test images). (a) Accuracy as heads are removed, least important first. (b) Normalized head importance; $\times$ marks the four removed heads.}
+\label{fig:pruning}
+\end{figure}
+ In hardware, heads are computed one at a time, and a 24-bit head mask selects which heads are computed. A removed head is skipped entirely: no Q/K/V, no attention cycles, and its context columns count as zero in the residual sum.
+
+\subsection{Streaming Encoder Block}
+
+Fig.~\ref{fig:block} shows one encoder block. It consists of seven units that run at the same time, each on its own image or head, connected by on-chip buffers. Every buffer holds two or three images (banks) and a completed-row counter per bank. Three mechanisms keep the units busy.
+
+\emph{Token relay.} A unit may read token $t$ as soon as the counter shows that the previous unit has written it, so LN1, Q/K/V, the residual, LN2, FC1 and FC2 follow each other token by token, and a block passes token $t$ to the next block before token 49 is finished.
+
+\emph{Head overlap.} Q/K/V writes the next head into one of three head slots while the attention unit (ATT) works on the current head. ATT itself has four stages, SCORE ($q\cdot k$ and the row maximum), SUM (exponential and row sum), PROB (division, \eqref{eq:prob}) and PV ($p\cdot V$), each working on a different row; a four-row buffer between stages covers the latency of the dividers.
+
+\emph{Image overlap.} A buffer bank is released when all its readers have finished, and the next image enters as soon as a bank is free. The block input X keeps an image until the first residual addition, after the whole attention, so it has three banks.
+
+Each buffer exposes a simple protocol. The producer allocates a free bank for a new image, writes rows in any lane order with per-lane write enables, and reports each completed row; each consumer sees its current bank, the image tag and the number of completed rows, reads row $t$ once that number exceeds $t$, and releases the bank when it is done. The image tag carries the image identifier and its head mask, so every unit knows which heads to compute without a global controller. A unit stalls only when the rows it needs are not written yet. Because all units have about the same work per image, these waits are short, and the other images in flight keep the units busy.
+
+Inside the units, each operation that takes several cycles is itself pipelined. The LayerNorm unit accepts a token every nine cycles: its statistics pipeline sums the 64 values and their squares in one adder tree, a small queue holds up to four tokens, and the eight dividers normalize eight elements per cycle. The linear units read one input row and issue one group of output columns per cycle through multiplier and adder-tree pipelines, so their throughput depends only on the number of columns per cycle.
+
+The frontend reads the raw image row by row, forms the 49 patches, computes the patch embedding with two output columns per cycle, and adds the CLS token and the position embedding; it needs about 1,760 cycles per image, well below the block interval. The final stage keeps only token 0, since LayerNorm acts on each token separately and the classifier uses only the CLS token; it starts as soon as token 0 leaves block 6, and the other 49 rows are discarded as they arrive.
+
+
+\subsection{Workload-Balanced Multiplier Allocation}
+
+In a stream of units, the slowest unit sets the time between images. A unit that computes $C$ output columns per token with $P$ columns per cycle needs about $50\lceil C/P\rceil$ cycles per image plus a fixed pipeline overhead; Q/K/V and ATT repeat this once per kept head. For a multiplier budget, a Python script finds the smallest target time that every unit of every block can meet and gives each unit the fewest multipliers that meet it. The budget is 3,484 matrix multipliers, the number used by v1, so both versions are compared at the same matrix-multiplier budget. Because pruning changes the work of each block, every head mask gets its own allocation, selected at compile time. Table~\ref{tab:alloc} lists the result with all heads: the four matrix units take about the same time, and the multipliers follow the work. In the pruned allocation, blocks 2, 3 and 5 compute two, three and three scores per cycle, which saves 64 multipliers in total. The hardware for all heads also runs any mask correctly; the per-mask allocation only removes idle hardware.
+
+\begin{table}[t]
+\caption{Work and Allocation per Block (All Heads, Cycle Model)}
+\label{tab:alloc}
+\centering
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lrcrr}
+\toprule
+Unit & MACs/image & Parallelism & Mult. & Cycles \\
+\midrule
+Q/K/V & 614,400 & 1 col. of each & 192 & 3,244 \\
+ATT (score) & 160,000 & 4 keys & 64 & \multirow{2}{*}{3,260} \\
+ATT (P$\cdot$V) & 160,000 & 1 column & 50 & \\
+FC1 & 409,600 & 2 columns & 128 & 3,210 \\
+FC2 & 409,600 & 1 column & 128 & 3,213 \\
+LN1, LN2 & -- & 8 elements & 2$\times$72 & 505 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Verification}
+
+The Python INT8 model is the golden reference; it exports the ROM contents, test images, expected logits and every intermediate tensor of the first image. The SystemVerilog testbench, run in Questa, checks every logit and class against the golden model, the token rows after the frontend and after every block, and every write into five internal buffers of every block (H1, C, R1, H2, G). A stress test adds random input gaps and output backpressure in 30\% of the cycles. A scoreboard matches every result to its image identifier, so lost, duplicated or reordered images are detected, and the testbench measures the latency of every image and the interval between results. Because the first mismatching buffer write points to one unit, a failure can be traced to its source without reading waveforms. Before the RTL was written, a Python cycle model of every unit estimated the interval and latency for each allocation; it is the model used by the allocation script, and comparing it with the measured numbers is how the stall in Section~\ref{sec:stall} was found.
+
+\section{Results}
+
+\subsection{Accuracy and Bit-Exactness}
+
+On the 10,000 MNIST test images, the INT8 model reaches 99.39\% with all heads (float: 99.46\%) and 98.80\% with four heads pruned (float: 98.99\%), and it predicts the same class as the float model for 99.79\% of the images. Table~\ref{tab:tests} lists the RTL tests on the first 1,000 test images (100 with random stalls). All logits and classes are identical to the golden model, also under random stalls, and the token rows and buffer writes checked for the first image are all correct. The RTL classifies 992 of these 1,000 images correctly with all heads and 983 with four heads pruned, exactly as the golden model does. The accuracies on all 10,000 images (Table~\ref{tab:acc}) are measured with the golden model, which the RTL matched on every image it was tested on.
+
+
+\begin{table}[t]
+\caption{RTL Test Results (Questa)}
+\label{tab:tests}
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccccc}
+\toprule
+Mask & Hardware & Images & Diff. & Interval & Latency \\
+\midrule
+all heads & all heads & 1,000 & 0 & 3,244 & 35,270 \\
+pruned & pruned & 1,000 & 0 & 3,244 & 32,707 \\
+pruned & all heads & 1,000 & 0 & 3,244 & 32,026 \\
+all heads$^*$ & all heads & 100 & 0 & 3,244 & 35,281 \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}
+{\footnotesize Diff.: largest logit difference to the golden model. Interval: cycles between results; latency: cycles for the first image. $^*$With random stalls.}
+\end{table}
+
+\begin{table}[t]
+\caption{Test Accuracy on 10,000 MNIST Images}
+\label{tab:acc}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccc}
+\toprule
+Model & Float & INT8 & Same class as float \\
+\midrule
+All 24 heads & 99.46\% & 99.39\% & 99.79\% \\
+4 heads pruned & 98.99\% & 98.80\% & 99.50\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Throughput, Utilization and Latency}
+
+After the pipeline fills, one image leaves every 3,244 cycles (Fig.~\ref{fig:results}a). In the frontend and the six blocks, an image needs 10.57 million matrix multiply-accumulates, so their 3,404 matrix multipliers cannot finish an image in fewer than 3,106 cycles (the classifier, whose 128 multipliers work once per image, is not counted). The measured interval is 4.4\% above this bound, a matrix-multiplier utilization (multiply-accumulates divided by multipliers $\times$ cycles) of 96\%. The sequential v1 with the same matrix-multiplier budget needs 21,045 cycles (14\% utilization), so streaming gives 6.5$\times$ the throughput, and the single-image latency drops from 128,934 to 35,270 cycles (3.7$\times$ lower). The measured numbers are within 1\% of the cycle model used for the allocation. Table~\ref{tab:v1v2} summarizes the comparison. v2 uses slightly fewer matrix multipliers than v1 (3,404 versus 3,484), so the speedup does not come from more matrix hardware. v2 does spend more elsewhere: its LayerNorm squares all 64 values of a token at once (864 multipliers instead of 192), and its buffers have more banks; neither sets the interval. When images arrive faster than one per interval, later images wait in the buffers of the first blocks, and their latency grows until the queue is full (42,305 cycles in the 1,000-image test); the latency of the first image is the latency of the pipeline itself.
+
+\begin{table}[t]
+\caption{Sequential (v1) and Streaming (v2) Designs}
+\label{tab:v1v2}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrr}
+\toprule
+ & v1 & v2 \\
+\midrule
+Matrix multipliers & 3,484 & 3,404 \\
+LayerNorm multipliers & 192 & 864 \\
+Cycles per image & 21,045 & 3,244 \\
+Latency of one image (cycles) & 128,934 & 35,270 \\
+Matrix-multiplier utilization & 14\% & 96\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fig.~\ref{fig:units} shows why: the four matrix units take 3,210--3,260 cycles per image, while LayerNorm and the residual addition take at most 505 cycles. The interval is set by the matrix units, so the nonlinear operations do not limit throughput.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_results.pdf}
+\caption{(a) Cycles per image at the same multiplier budget: sequential v1, streaming v2, and the bound set by the multiplier count. (b) Latency of the first image with all heads and with four heads pruned.}
+\label{fig:results}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_units.pdf}
+\caption{Cycles per image of the units of one block (all heads); numbers under the labels are their multipliers. Bars are from the cycle model; the dashed line is the measured interval.}
+\label{fig:units}
+\end{figure}
+
+\subsection{A Stall Found in Simulation}
+\label{sec:stall}
+
+The first complete run produced one image every 4,200 cycles, 29\% slower than the model predicted, and the latency of later images kept growing. Per-unit analysis traced the gap to ATT. Each PROB divider returns its quotient about 10 cycles after the operands enter, and with only two rows between stages, PROB could start row $t{+}1$ only after PV had released row $t{-}1$. The P$\cdot$V stage then waited about 10 cycles per row and took about 27 cycles instead of 16. Four-row buffers between the attention stages, and a third head slot so that Q/K/V never waits for ATT, removed the stall: the interval became 3,244 cycles. The fix only added on-chip storage. The dividers are as slow as before; with more rows in flight, their latency is simply hidden.
+
+\subsection{Effect of Head Pruning}
+
+With four heads pruned, the single-image latency falls by 7\% (35,270 to 32,707 cycles) with the pruned allocation, which also uses 64 fewer multipliers (3,340) at the same interval (Fig.~\ref{fig:results}b). The hardware for all heads runs the pruned model at 32,026 cycles ($-9\%$), because its pruned blocks have spare score lanes. The throughput does not change, because blocks 1, 4 and 6 keep all four heads and set the interval.
+
+
+\section{Discussion}
+
+\emph{Relation to prior work.} The techniques used here are established individually: integer inference \cite{jacob,ivit}, head importance pruning \cite{michel}, and pipelined accelerators with high utilization \cite{vita}. Table~\ref{tab:prior} places this design among the works cited in the introduction. What this work adds is the combination, and what happens when the three meet. Exact nonlinear units add latency, which the stream must hide (Section~\ref{sec:stall}); pruning unbalances the blocks, which the per-mask allocation corrects; and pruning only saves cycles because heads are scheduled one at a time. Absolute throughput is not compared with HeatViT \cite{heatvit} or ViTA \cite{vita}, which use ImageNet-scale models on real boards; the utilization reached here is in the same range as ViTA's.
+
+\begin{table}[t]
+\caption{Focus of Related Accelerators and This Work}
+\label{tab:prior}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccc}
+\toprule
+Work & Nonlinear ops & Pruning & Dataflow \\
+\midrule
+I-ViT \cite{ivit} & shift approximation & -- & -- \\
+SOLE \cite{sole} & approximate units & -- & -- \\
+HeatViT \cite{heatvit} & approximate & token & layer by layer \\
+Parikh et al. \cite{parikh} & -- & block, token & multi-level parallel \\
+ViTA \cite{vita} & -- & -- & head pipeline \\
+This work & exact $\div$, $\sqrt{\cdot}$ & head & token streaming \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}
+{\footnotesize --: not a focus of the work.}
+\end{table}
+
+\emph{Costs.} Dedicated nonlinear units cost area in exchange for throughput. LayerNorm uses 144 multipliers per block (864 in total, about 25\% on top of the matrix multipliers) and is idle about 85\% of the time; the dividers are built from adders and registers rather than multipliers. By our count, keeping all data on chip needs about 63\,KB of buffers (55\,KB between units, 7\,KB of head slots) and 31\,KB of weights per block, or about 570\,KB for the whole model, which suits this small model and should fit in the block RAM of a mid-size FPGA (an estimate, since the design has not been synthesized), but would not hold for ImageNet-scale ViTs. The exact dividers and square roots could be replaced by approximations to save logic, but the design would then no longer be bit-exact with the reference; since they do not set the interval, the throughput would stay the same.
+ For larger models the same structure would need weights streamed from external memory and tiled buffers; the head-serial schedule and per-mask allocation would carry over, but the balance between units would have to include memory bandwidth.
+
+\emph{Limitations.} MNIST is an easy task, so the small accuracy loss mainly shows that the integer datapath is correct, not that it would hold on harder data. The clock rate and resource use are not known until the design is synthesized. Pruning lowers latency and hardware but not throughput, because three blocks keep all heads.
+
+\emph{Verification.} Checking inside the blocks turned out to be as important as checking the final logits. A streaming design can produce correct logits for one image while mixing data of neighboring images, or can be correct but slow; buffer-level checks localized functional errors to one unit, and comparing measured and modeled cycle counts exposed the stall of Section~\ref{sec:stall} even though every result was correct.
+
+\emph{Future work.} Computing all heads row by row instead of one after another would make the K/V of all heads ready together; a first estimate is about 40\% lower latency with the same multipliers. Pruning at least one head in every block would let pruning raise throughput as well, at some cost in accuracy that fine-tuning may recover. Shrinking LayerNorm, which is mostly idle, would free about 670 multipliers for the matrix units, roughly 15--20\% more throughput at the same budget. Synthesis and a harder dataset such as CIFAR-10 are the next steps.
+
+\section*{Acknowledgements}
+The author thanks Prof. Tony Geng for his guidance throughout this project, and PhD mentor Ruibing Song for many helpful discussions and comments.
+
+\section*{CRediT Author Statement}
+Zhengran Pan: Conceptualization, Methodology, Software, Validation, Formal Analysis, Investigation, Visualization, Writing -- Original Draft, Writing -- Review \& Editing.
+
+\begin{thebibliography}{00}
+
+\bibitem{vit_paper}
+A. Dosovitskiy \emph{et al.}, ``An image is worth 16x16 words: Transformers for image recognition at scale,'' in \textit{Proc. Int. Conf. Learning Representations (ICLR)}, 2021.
+
+\bibitem{transformer}
+A. Vaswani \emph{et al.}, ``Attention is all you need,'' in \textit{Advances in Neural Information Processing Systems 30 (NeurIPS)}, 2017, pp. 5998--6008.
+
+\bibitem{kim_survey}
+S. Kim \emph{et al.}, ``Full stack optimization of transformer inference: A survey,'' arXiv:2302.14017, 2023.
+
+\bibitem{sole}
+W. Wang, S. Zhou, W. Sun, P. Sun, and Y. Liu, ``SOLE: Hardware-software co-design of softmax and LayerNorm for efficient transformer inference,'' arXiv:2510.17189, 2025.
+
+\bibitem{fpga_survey}
+A. Blankestijn, U. Odyurt, and A. Yousefzadeh, ``Recent developments in transformer inference deployment on FPGA platforms: A survey,'' \textit{J. Systems Architecture}, 2026, doi: 10.1016/j.sysarc.2026.103841.
+
+\bibitem{ivit}
+Z. Li and Q. Gu, ``I-ViT: Integer-only quantization for efficient vision transformer inference,'' in \textit{Proc. IEEE/CVF Int. Conf. Computer Vision (ICCV)}, 2023, pp. 17065--17075.
+
+\bibitem{heatvit}
+P. Dong \emph{et al.}, ``HeatViT: Hardware-efficient adaptive token pruning for vision transformers,'' in \textit{Proc. IEEE Int. Symp. High-Performance Computer Architecture (HPCA)}, 2023.
+
+\bibitem{parikh}
+D. Parikh, S. Li, B. Zhang, R. Kannan, C. Busart, and V. Prasanna, ``Accelerating ViT inference on FPGA through static and dynamic pruning,'' arXiv:2403.14047, 2024.
+
+\bibitem{vita}
+S. Nag, G. Datta, S. Kundu, N. Chandrachoodan, and P. A. Beerel, ``ViTA: A vision transformer inference accelerator for edge applications,'' in \textit{Proc. IEEE Int. Symp. Circuits and Systems (ISCAS)}, 2023, doi: 10.1109/ISCAS46773.2023.10181988.
+
+\bibitem{vit_repo}
+gejinchen, ``PyTorch-Vision-Transformer-ViT-MNIST-CIFAR10,'' GitHub repository. [Online]. Available: \url{https://github.com/gejinchen/PyTorch-Vision-Transformer-ViT-MNIST-CIFAR10}
+
+\bibitem{jacob}
+B. Jacob \emph{et al.}, ``Quantization and training of neural networks for efficient integer-arithmetic-only inference,'' in \textit{Proc. IEEE/CVF Conf. Computer Vision and Pattern Recognition (CVPR)}, 2018, pp. 2704--2713.
+
+\bibitem{michel}
+P. Michel, O. Levy, and G. Neubig, ``Are sixteen heads really better than one?'' in \textit{Advances in Neural Information Processing Systems 32 (NeurIPS)}, 2019, pp. 14014--14024.
+
+\end{thebibliography}
+
+\end{document}

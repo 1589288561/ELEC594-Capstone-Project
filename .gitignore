@@ -1,0 +1,16 @@
+# simulation outputs
+work/
+transcript
+*.wlf
+*.vstf
+run_1000/logs/
+# python
+__pycache__/
+*.pyc
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.synctex.gz
+*.fls
+*.fdb_latexmk

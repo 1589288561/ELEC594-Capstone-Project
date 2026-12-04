@@ -1,0 +1,18 @@
+{
+  "f_pix": 7,
+  "f_w_pe": 8,
+  "f_pos": 7,
+  "f_x": 4,
+  "f_ln": 4,
+  "f_qk": 4,
+  "f_v": 4,
+  "f_exp_in": 4,
+  "f_p": 7,
+  "prob_unsigned": false,
+  "f_fc1": 4,
+  "f_gelu": 4,
+  "f_cfc1": 4,
+  "f_tanh": 7,
+  "f_w": 8,
+  "f_w_cfc2": 7
+}
